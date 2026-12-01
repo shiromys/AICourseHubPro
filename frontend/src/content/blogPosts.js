@@ -195,6 +195,16 @@ export const BLOG_ARTICLES = [
     slug: 'ai-skills-employers-looking-for-2027',
     featured: false,
   },
+  {
+    id: 20,
+    title: "What's New at AICourseHubPro: Free Templates, Verified Certificates, and More",
+    excerpt: "A free resource library with 12 downloadable templates, individual blog post pages, a redesigned certificate system, and a restructured course experience — here is everything that changed.",
+    category: 'Industry News',
+    readTime: '6 min read',
+    date: 'Dec 1, 2026',
+    slug: 'whats-new-aicoursehubpro-platform-update-dec-2026',
+    featured: false,
+  },
   // ── Add new articles below this line ──────
 ];
 
