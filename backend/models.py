@@ -264,3 +264,107 @@ class RoleplaySession(db.Model):
     feedback = db.Column(JSON, nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+# ==========================================================================
+# APPLICATION NEXUS - SUPPORT API (see support_api.py)
+# ==========================================================================
+
+# 13. SUPPORT TICKET + MESSAGES
+# A conversation with one person. Created from the public contact form (channel 'form') and
+# read/answered by the Application Nexus through the Support API. source_contact_id links back
+# to the ContactMessage row so the existing admin Support Inbox keeps working unchanged.
+class SupportTicket(db.Model):
+    __tablename__ = 'support_tickets'
+    id = db.Column(db.Integer, primary_key=True)
+    subject = db.Column(db.String(200), nullable=False)
+    status = db.Column(db.String(20), nullable=False, default='open')       # open | pending | resolved | closed
+    priority = db.Column(db.String(20), nullable=False, default='normal')   # low | normal | high | urgent
+    channel = db.Column(db.String(20), nullable=False, default='form')      # email | in_app | form | chat
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True, index=True)
+    user_email = db.Column(db.String(255), nullable=False)
+    assignee = db.Column(db.String(100), nullable=True)                     # Nexus support person's ID
+    source_contact_id = db.Column(db.Integer, nullable=True, unique=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+
+
+class SupportMessage(db.Model):
+    __tablename__ = 'support_messages'
+    id = db.Column(db.Integer, primary_key=True)
+    ticket_id = db.Column(db.Integer, db.ForeignKey('support_tickets.id'), nullable=False, index=True)
+    type = db.Column(db.String(10), nullable=False)                         # user | reply | note (note is internal)
+    author = db.Column(db.String(100), nullable=False)
+    body_text = db.Column(db.Text, nullable=False)
+    body_html = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
+
+# 14. NEXUS API KEYS - only a SHA-256 hash of each key is stored; the key itself is shown once.
+class NexusApiKey(db.Model):
+    __tablename__ = 'nexus_api_keys'
+    id = db.Column(db.Integer, primary_key=True)
+    label = db.Column(db.String(100), nullable=False)
+    key_prefix = db.Column(db.String(16), nullable=False)       # first characters, so a key can be recognised
+    key_hash = db.Column(db.String(64), unique=True, nullable=False)
+    scopes = db.Column(db.String(100), nullable=False)          # comma list of: support, billing:read, activity:read
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    created_by = db.Column(db.String(120), nullable=True)
+    expires_at = db.Column(db.DateTime, nullable=True)          # set on the old key when it is rotated (grace period)
+    revoked_at = db.Column(db.DateTime, nullable=True)
+    last_used_at = db.Column(db.DateTime, nullable=True)
+    last_used_ip = db.Column(db.String(64), nullable=True)
+
+
+# 15. NEXUS SETTINGS (single row): webhook target + signing secret, IP allowlist, how far back support may look
+class NexusConfig(db.Model):
+    __tablename__ = 'nexus_config'
+    id = db.Column(db.Integer, primary_key=True)
+    webhook_url = db.Column(db.String(500), nullable=True)
+    webhook_secret = db.Column(db.String(80), nullable=True)
+    ip_allowlist = db.Column(db.Text, nullable=True)            # one IP or CIDR per line / comma; empty = any address
+    history_days = db.Column(db.Integer, nullable=False, default=365)   # 1..365: how far back billing/activity may reach
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+# 16. AUDIT TRAIL OF EVERY CALL MADE WITH A NEXUS KEY (who - X-Nexus-Agent - did what)
+class NexusApiLog(db.Model):
+    __tablename__ = 'nexus_api_logs'
+    id = db.Column(db.Integer, primary_key=True)
+    key_id = db.Column(db.Integer, nullable=True, index=True)
+    agent = db.Column(db.String(100), nullable=True)
+    method = db.Column(db.String(8), nullable=False)
+    path = db.Column(db.String(255), nullable=False)
+    status = db.Column(db.Integer, nullable=False)
+    ip = db.Column(db.String(64), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+
+
+# 17. IDEMPOTENCY - a retried POST/PATCH with the same Idempotency-Key gets the first answer back
+class NexusIdempotency(db.Model):
+    __tablename__ = 'nexus_idempotency'
+    __table_args__ = (db.UniqueConstraint('key_id', 'idem_key', 'method', 'path', name='uq_nexus_idem'),)
+    id = db.Column(db.Integer, primary_key=True)
+    key_id = db.Column(db.Integer, nullable=False)
+    idem_key = db.Column(db.String(120), nullable=False)
+    method = db.Column(db.String(8), nullable=False)
+    path = db.Column(db.String(255), nullable=False)
+    status = db.Column(db.Integer, nullable=False, default=0)   # 0 = still being processed
+    body = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+
+
+# 18. OUTGOING WEBHOOKS (queue + retry state)
+class NexusWebhookDelivery(db.Model):
+    __tablename__ = 'nexus_webhook_deliveries'
+    id = db.Column(db.Integer, primary_key=True)
+    event = db.Column(db.String(40), nullable=False)
+    object_id = db.Column(db.String(40), nullable=False)
+    payload = db.Column(db.Text, nullable=False)
+    status = db.Column(db.String(12), nullable=False, default='pending', index=True)   # pending | delivered | failed
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    next_attempt_at = db.Column(db.DateTime, nullable=True, index=True)
+    last_status_code = db.Column(db.Integer, nullable=True)
+    last_error = db.Column(db.String(300), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    delivered_at = db.Column(db.DateTime, nullable=True)

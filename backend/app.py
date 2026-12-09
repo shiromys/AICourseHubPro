@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from flask_migrate import Migrate
 from models import User, Course, Enrollment, ContactMessage, AuditLog, SystemSetting, FlaggedPayment, UserActivity, NewsletterSubscriber, NewsletterIssue, LessonAttempt, RoleplaySession, ResourceDownload
 from database import db
+import support_api
 from sqlalchemy import func, case
 from sqlalchemy.exc import IntegrityError
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -530,6 +531,13 @@ def contact_form():
     new_msg = ContactMessage(name=name, email=user_email, subject=subject, message=message)
     db.session.add(new_msg)
     db.session.commit()
+
+    # Mirror it as a support ticket so the Application Nexus can see and answer it. Must never break the form.
+    try:
+        support_api.create_ticket_from_contact(new_msg)
+    except Exception as e:
+        db.session.rollback()
+        print(f"Nexus ticket mirror failed: {e}", flush=True)
 
     # Escape what the visitor typed so it cannot inject markup into our inbox.
     safe_name = html_lib.escape(str(name or 'User'))
@@ -1110,6 +1118,7 @@ def soft_delete_user(user_id):
     
     user.is_deleted = True
     db.session.commit()
+    support_api.notify_user_deleted(user.id)   # tells the Application Nexus to drop everything it holds on this user
     return jsonify({"msg": "User deleted"})
 
 @app.route('/api/users/<int:user_id>/restore', methods=['POST'])
@@ -4778,6 +4787,13 @@ def my_upgrade_notice():
                         "new_title": new.title if new else c.title, "completed": e.status == 'completed' or bool(e.certificate_id),
                         "progress": e.progress or 0, "closes_at": _iso(_legacy_access_end(e)), "closed": _legacy_closed(c, e)})
     return jsonify({"notices": notices}), 200
+
+
+# Application Nexus: standard Support API (/support/v1) + the admin endpoints behind the "Nexus Integration" tab.
+support_api.register_support_api(
+    app, send_email=send_email, summarize_user_agent=summarize_user_agent, throttled=throttled,
+    client_ip=client_ip, require_admin=_require_admin, maintenance_state=_maintenance_state,
+    cron_authorised=_cron_authorised, domain=DOMAIN, ContactMessage=ContactMessage)
 
 
 if __name__ == '__main__':
