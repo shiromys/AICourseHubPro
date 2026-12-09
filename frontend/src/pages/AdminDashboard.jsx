@@ -22,6 +22,7 @@ import FlaggedPaymentsPanel from '../components/admin/FlaggedPaymentsPanel';
 import RevenuePanel from '../components/admin/RevenuePanel';
 import ResourcesPanel from '../components/admin/ResourcesPanel';
 import ContentPanel from '../components/admin/ContentPanel';
+import NexusPanel from '../components/admin/NexusPanel';
 import AdminSearch, { useDebounced } from '../components/admin/AdminSearch';
 import MaintenanceModal, { tzName } from '../components/admin/MaintenanceModal';
 
@@ -47,10 +48,19 @@ const SidebarItem = ({ id, icon: Icon, label, activeTab, setActiveTab, closeMobi
   </button>
 );
 
+// Links from the Application Nexus open the admin on a given tab (and search), e.g. /admin?tab=users&q=ann@example.com
+const DEEP_LINK_TABS = ['users', 'deleted_users', 'nexus'];
+const deepLink = () => {
+  try {
+    const p = new URLSearchParams(window.location.search);
+    return { tab: DEEP_LINK_TABS.includes(p.get('tab')) ? p.get('tab') : null, q: (p.get('q') || '').slice(0, 100) };
+  } catch { return { tab: null, q: '' }; }
+};
+
 const AdminDashboard = () => {
   const navigate = useNavigate();
   const fileInputRef = useRef(null); 
-  const [activeTab, setActiveTab] = useState('overview'); 
+  const [activeTab, setActiveTab] = useState(() => deepLink().tab || 'overview'); 
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
 
   // --- DATA STATES ---
@@ -64,7 +74,7 @@ const AdminDashboard = () => {
   const [grantAmount, setGrantAmount] = useState('');
   const [resetConfirm, setResetConfirm] = useState('');
   const [messages, setMessages] = useState([]);
-  const [userSearch, setUserSearch] = useState('');
+  const [userSearch, setUserSearch] = useState(() => (['users', 'deleted_users'].includes(deepLink().tab) ? deepLink().q : ''));
   const [userTotal, setUserTotal] = useState(0);
   const [supportSearch, setSupportSearch] = useState('');
   const [courseSearch, setCourseSearch] = useState('');
@@ -122,7 +132,8 @@ const AdminDashboard = () => {
       setMessages(r.data);
     } catch (e) { console.error('Fetch Error:', e); }
   };
-  useEffect(() => { setUserSearch(''); setSupportSearch(''); }, [activeTab]);
+  const lastTab = useRef(activeTab);   // only clear the searches when the tab really changes (keeps a deep-link search)
+  useEffect(() => { if (lastTab.current === activeTab) return; lastTab.current = activeTab; setUserSearch(''); setSupportSearch(''); }, [activeTab]);
   useEffect(() => {
     if (activeTab === 'users') refreshUsers('active');
     else if (activeTab === 'deleted_users') refreshUsers('deleted');
@@ -477,6 +488,7 @@ const AdminDashboard = () => {
           <SidebarItem id="analytics" icon={TrendingUp} label="Analytics" activeTab={activeTab} setActiveTab={setActiveTab} closeMobileMenu={() => setIsSidebarOpen(false)} />
           <p className="text-xs font-bold text-gray-400 uppercase mt-6 mb-2 px-2">System</p>
           <SidebarItem id="support" icon={Mail} label="Support Inbox" activeTab={activeTab} setActiveTab={setActiveTab} closeMobileMenu={() => setIsSidebarOpen(false)} />
+          <SidebarItem id="nexus" icon={KeyRound} label="Nexus Integration" activeTab={activeTab} setActiveTab={setActiveTab} closeMobileMenu={() => setIsSidebarOpen(false)} />
           <SidebarItem id="audit" icon={FileText} label="Audit Logs" activeTab={activeTab} setActiveTab={setActiveTab} closeMobileMenu={() => setIsSidebarOpen(false)} />
           <SidebarItem id="system" icon={Activity} label="System Health" activeTab={activeTab} setActiveTab={setActiveTab} closeMobileMenu={() => setIsSidebarOpen(false)} />
           <SidebarItem id="settings" icon={Settings} label="Global Settings" activeTab={activeTab} setActiveTab={setActiveTab} closeMobileMenu={() => setIsSidebarOpen(false)} />
@@ -498,7 +510,7 @@ const AdminDashboard = () => {
               <Menu size={24} />
             </button>
             <div>
-              <h1 className="text-xl md:text-2xl font-bold text-gray-900 capitalize">{({ revenue: 'Revenue & Sales', system: 'System Health', flagged: 'Flagged Payments', audit: 'Audit Logs', settings: 'Global Settings', support: 'Support Inbox', course_upgrade: 'Course Upgrade', resources: 'Resource Downloads', content: 'Content Status' })[activeTab] || activeTab.replace('_', ' ')}</h1>
+              <h1 className="text-xl md:text-2xl font-bold text-gray-900 capitalize">{({ revenue: 'Revenue & Sales', system: 'System Health', flagged: 'Flagged Payments', audit: 'Audit Logs', settings: 'Global Settings', support: 'Support Inbox', course_upgrade: 'Course Upgrade', resources: 'Resource Downloads', content: 'Content Status', nexus: 'Nexus Integration' })[activeTab] || activeTab.replace('_', ' ')}</h1>
               <p className="hidden md:flex text-gray-500 text-xs mt-1 items-center gap-1"><span className={`w-2 h-2 rounded-full ${headerDb === null ? 'bg-gray-300' : headerDb ? 'bg-green-500' : 'bg-red-500'}`}></span> {headerDb === null ? 'Checking database…' : headerDb ? 'Database connected' : 'Database or API unreachable'}</p>
             </div>
           </div>
@@ -616,6 +628,7 @@ const AdminDashboard = () => {
         {activeTab === 'resources' && <ResourcesPanel />}
         {activeTab === 'content' && <ContentPanel courses={courses} />}
         {activeTab === 'audit' && <AuditLogsPanel />}
+        {activeTab === 'nexus' && <NexusPanel />}
 
         {/* SUPPORT TAB */}
         {activeTab === 'support' && (
