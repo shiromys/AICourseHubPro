@@ -632,6 +632,21 @@ def test_admin_config_webhook_and_secret(client, monkeypatch):
     assert len(client.get('/api/admin/nexus/deliveries', headers=ah).get_json()['items']) == 1
 
 
+def test_admin_can_set_the_nexus_signing_secret(client, monkeypatch):
+    seed()
+    ah = admin_headers()
+    client.put('/api/admin/nexus/config', headers=ah, json={'webhook_url': 'https://nexus.example.com/hooks/x'})
+    for bad in ('short', 'has a space in the middle of it', 'x' * 300):
+        assert client.put('/api/admin/nexus/config', headers=ah, json={'webhook_secret': bad}).status_code == 400
+    given = 'test-secret-from-the-nexus-0123456789abcdef'
+    assert client.put('/api/admin/nexus/config', headers=ah, json={'webhook_secret': ' ' + given + ' '}).status_code == 200
+    assert client.get('/api/admin/nexus/webhook-secret', headers=ah).get_json()['secret'] == given
+    calls = []
+    monkeypatch.setattr(support_api.requests, 'post', lambda url, **kw: calls.append(kw) or FakeResp(200))
+    client.post('/api/admin/nexus/webhook-test', headers=ah)
+    assert calls[0]['headers']['X-Signature'] == 'sha256=' + hmac.new(given.encode(), calls[0]['data'], hashlib.sha256).hexdigest()
+
+
 def test_admin_call_log(client):
     seed()
     key, _ = make_key()

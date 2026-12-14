@@ -57,6 +57,7 @@ const NexusPanel = () => {
   const [newKey, setNewKey] = useState(null);                 // { key, title } - shown once
   const [webhookUrl, setWebhookUrl] = useState('');
   const [secret, setSecret] = useState(null);
+  const [secretIn, setSecretIn] = useState('');
   const [ipList, setIpList] = useState('');
   const [history, setHistory] = useState(365);
   const [busy, setBusy] = useState('');
@@ -99,6 +100,10 @@ const NexusPanel = () => {
   };
   const saveWebhook = () => run('webhook', () => axios.put(`${API_BASE_URL}/api/admin/nexus/config`, { webhook_url: webhookUrl }, { headers: authHeaders() }), 'Webhook address saved.');
   const saveSecurity = () => run('security', () => axios.put(`${API_BASE_URL}/api/admin/nexus/config`, { ip_allowlist: ipList, history_days: Number(history) }, { headers: authHeaders() }), 'Security settings saved.');
+  const saveSecret = () => run('secretin', async () => {
+    await axios.put(`${API_BASE_URL}/api/admin/nexus/config`, { webhook_secret: secretIn }, { headers: authHeaders() });
+    setSecretIn(''); setSecret(null);
+  }, 'Signing secret saved.');
   const reveal = () => run('reveal', async () => { const r = await axios.get(`${API_BASE_URL}/api/admin/nexus/webhook-secret`, { headers: authHeaders() }); setSecret(r.data.secret); });
   const regenerate = () => {
     if (!window.confirm('Create a new signing secret?\n\nThe old one stops working. Give the new secret to the Nexus team straight away, or its updates will be rejected.')) return;
@@ -197,6 +202,11 @@ const NexusPanel = () => {
           {secret ? <CopyField value={secret} secret /> : (
             <button onClick={reveal} disabled={busy === 'reveal'} className="px-3 py-2 border border-gray-300 rounded-lg text-sm font-bold text-gray-700 flex items-center gap-1"><Eye size={14} /> Show secret</button>)}
           <p className="text-xs text-gray-500 mt-1">Each update carries an <code>{data.webhook.signature_header}</code> header. The Nexus checks it with this secret. Viewing it is recorded in the Audit Logs.</p>
+          <p className="text-xs font-bold text-gray-500 uppercase mt-3 mb-1">Or paste the secret the Nexus gave you</p>
+          <div className="flex gap-2">
+            <input type="password" autoComplete="off" value={secretIn} onChange={e => setSecretIn(e.target.value)} placeholder="Paste the Nexus signing secret" className="flex-1 border border-gray-300 rounded-lg px-3 py-2 text-sm" />
+            <button disabled={busy === 'secretin' || secretIn.trim().length < 16} onClick={saveSecret} className="px-4 py-2 bg-red-600 text-white rounded-lg text-sm font-bold disabled:opacity-50">Save secret</button>
+          </div>
         </div>
         <div className="flex flex-wrap gap-2">
           <button onClick={sendTest} disabled={busy === 'test' || !data.config.webhook_url} className="px-3 py-2 bg-gray-900 text-white rounded-lg text-sm font-bold disabled:opacity-50 flex items-center gap-1">{busy === 'test' ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />} Send a test update</button>

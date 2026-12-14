@@ -1309,6 +1309,12 @@ def admin_update_config():
                 return jsonify({'msg': bad}), 400
         cfg.webhook_url = url or None
         changes.append(f'webhook URL {"set" if url else "cleared"}')
+    if data.get('webhook_secret'):
+        sec = str(data['webhook_secret']).strip()
+        if len(sec) < 16 or len(sec) > 256 or any(ch.isspace() for ch in sec):
+            return jsonify({'msg': 'The signing secret must be 16 to 256 characters with no spaces.'}), 400
+        cfg.webhook_secret = sec
+        changes.append('signing secret replaced with the one given by the Nexus')
     if 'ip_allowlist' in data:
         nets, bad = _parse_allowlist(data['ip_allowlist'] or '')
         if bad:
