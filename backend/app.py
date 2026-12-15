@@ -1403,6 +1403,14 @@ def delete_course(course_id):
 # 6b. SHARED HELPERS: ACTIVITY LOG + DUPLICATE-PAYMENT FLAGGING
 # ==========================================
 
+def _send_purchase_email(user, course_id, subject, html_content):
+    """Sends the purchase confirmation (our receipt) and records whether it reached the mail provider, so support
+    can answer "did my receipt go out?" in the Nexus. Only 'sent' or 'failed' is stored - never the address."""
+    ok = send_email(user.email, subject, html_content)
+    log_activity(user.id, 'purchase_email', detail='sent' if ok else 'failed', course_id=course_id)
+    return ok
+
+
 def log_activity(user_id, event_type, detail=None, path=None, course_id=None):
     """Appends one row to the user's digital footprint. Never raises - tracking must
     not be able to break login, payment or learning. Call it AFTER your own commit
@@ -2021,7 +2029,7 @@ def verify_payment():
 
                 user = db.session.get(User, user_id)
                 email_content = get_email_template("All-Access Pass Unlocked! 🚀", f"You have successfully unlocked all {enrolled_count} remaining courses.", "Go to Dashboard", f"{DOMAIN}/dashboard")
-                send_email(user.email, "Welcome to the All-Access Pass", email_content)
+                _send_purchase_email(user, None, "Welcome to the All-Access Pass", email_content)
 
                 return jsonify({"msg": "Bundle Enrolled", "status": "enrolled", "courses_added": enrolled_count}), 200
 
@@ -2053,7 +2061,7 @@ def verify_payment():
                     course = db.session.get(Course, course_id)
                     log_activity(user_id, 'payment', detail=f"Purchased {course.title if course else course_id}", course_id=course_id)
                     email_content = get_email_template("Course Unlocked! 🎓", f"You have successfully enrolled in {course.title}.", "Start Learning", f"{DOMAIN}/dashboard")
-                    send_email(user.email, f"Welcome to {course.title}", email_content)
+                    _send_purchase_email(user, course.id, f"Welcome to {course.title}", email_content)
 
                 return jsonify({"msg": "Enrolled", "status": "enrolled"}), 200
 
@@ -2472,7 +2480,7 @@ def stripe_webhook():
             user = db.session.get(User, user_id)
             if user and enrolled_count > 0:
                 email_content = get_email_template("All-Access Pass Unlocked! 🚀", f"You have successfully unlocked all {enrolled_count} remaining courses.", "Go to Dashboard", f"{DOMAIN}/dashboard")
-                send_email(user.email, "Welcome to the All-Access Pass", email_content)
+                _send_purchase_email(user, None, "Welcome to the All-Access Pass", email_content)
             
         # --- SINGLE COURSE UNLOCK LOGIC ---
         elif course_id:
@@ -2498,7 +2506,7 @@ def stripe_webhook():
                 course = db.session.get(Course, course_id)
                 if user and course:
                     email_content = get_email_template("Course Unlocked! 🎓", f"You have successfully enrolled in {course.title}.", "Start Learning", f"{DOMAIN}/dashboard")
-                    send_email(user.email, f"Welcome to {course.title}", email_content)
+                    _send_purchase_email(user, course.id, f"Welcome to {course.title}", email_content)
 
     return jsonify({'status': 'success'}), 200
 

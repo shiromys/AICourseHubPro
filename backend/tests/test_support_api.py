@@ -655,6 +655,142 @@ def test_admin_call_log(client):
     assert log['total'] >= 1 and log['items'][0]['agent'] == 'agent-7' and log['items'][0]['path'] == '/support/v1/tickets'
 
 
+# ------------------------------------------------------------------ guests (spec v4.2) and billing detail (spec v4.1)
+def _write_in(email, name='Zed', subject='Course Support', message='Cannot open lesson 2'):
+    with app.app_context():
+        cm = ContactMessage(name=name, email=email, subject=subject, message=message)
+        db.session.add(cm)
+        db.session.commit()
+        return support_api.create_ticket_from_contact(cm).id
+
+
+def test_guest_who_only_wrote_in_is_a_user_with_an_id(client):
+    seed()
+    key, _ = make_key()
+    tid = _write_in('zed@example.com')
+    t = client.get(f'/support/v1/tickets/{tid}', headers=H(key)).get_json()
+    gid = t['user_id']
+    assert gid.startswith('g-') and t['user_email'] == 'zed@example.com'
+    u = client.get(f'/support/v1/users/{gid}', headers=H(key)).get_json()
+    assert u['id'] == gid and u['account_type'] == 'guest' and u['email'] == 'zed@example.com' and u['name'] == 'Zed'
+    assert u['email_verified'] is False and u['account_status'] == 'active' and u['previous_ids'] == []
+    found = client.get('/support/v1/users?email=ZED@example.com', headers=H(key)).get_json()['items']
+    assert [x['id'] for x in found] == [gid]
+    # An address used as the id (what the Nexus falls back to when a ticket has no id) works too.
+    assert client.get('/support/v1/users/zed%40example.com', headers=H(key)).get_json()['id'] == gid
+    assert [x['id'] for x in client.get(f'/support/v1/users/{gid}/tickets', headers=H(key)).get_json()['items']] == [str(tid)]
+    bill = client.get(f'/support/v1/users/{gid}/billing', headers=H(key))
+    assert bill.status_code == 200
+    b = bill.get_json()
+    assert b['user_id'] == gid and b['plan_status'] == 'none' and b['items'] == [] and b['total_paid'] == '0.00' and b['last_payment_at'] is None
+    assert client.get(f'/support/v1/users/{gid}/billing/events', headers=H(key)).get_json()['items'] == []
+    act = client.get(f'/support/v1/users/{gid}/activity', headers=H(key)).get_json()['items']
+    assert [e['type'] for e in act] == ['ticket']
+    sec = client.get(f'/support/v1/users/{gid}/sections', headers=H(key))
+    assert sec.status_code == 200 and sec.get_json()['user_id'] == gid
+    assert {x['id'] for x in sec.get_json()['sections']} == {'account', 'courses', 'results', 'certificates'}
+    for bad in ('g-999999', 'abc', 'g-', '999999'):
+        assert client.get(f'/support/v1/users/{bad}', headers=H(key)).status_code == 404
+
+
+def test_guest_search_and_deleted_people(client):
+    ids = seed()
+    key, _ = make_key()
+    _write_in('zed@example.com')
+    _write_in('gone@example.com')              # an address that belonged to a deleted account is never a guest
+    names = {x['email'] for x in client.get('/support/v1/users?q=example.com', headers=H(key)).get_json()['items']}
+    assert 'zed@example.com' in names and 'gone@example.com' not in names
+    assert client.get('/support/v1/users?email=gone@example.com', headers=H(key)).get_json()['items'] == []
+    assert client.get('/support/v1/users/gone%40example.com', headers=H(key)).status_code == 404
+    assert client.get(f"/support/v1/users/{ids['gone']}", headers=H(key)).status_code == 404
+
+
+def test_guest_who_registers_keeps_their_history(client):
+    seed()
+    key, _ = make_key()
+    tid = _write_in('yan@example.com', name='Yan')
+    gid = client.get(f'/support/v1/tickets/{tid}', headers=H(key)).get_json()['user_id']
+    assert gid.startswith('g-')
+    with app.app_context():
+        yan = User(email='yan@example.com', password='HASHED', name='Yan')
+        db.session.add(yan)
+        db.session.commit()
+        new_id = str(yan.id)
+    assert client.get(f'/support/v1/tickets/{tid}', headers=H(key)).get_json()['user_id'] == new_id
+    for path in (gid, new_id):
+        u = client.get(f'/support/v1/users/{path}', headers=H(key)).get_json()
+        assert u['id'] == new_id and u['account_type'] == 'registered' and u['previous_ids'] == [gid]
+    assert [x['id'] for x in client.get(f'/support/v1/users/{new_id}/tickets', headers=H(key)).get_json()['items']] == [str(tid)]
+
+
+def test_guest_checkout_account_is_a_guest_until_it_is_set_up(client):
+    seed()
+    key, _ = make_key()
+    with app.app_context():
+        u = User(email='pat@example.com', password='x', name='Pat', signup_source='guest_checkout', account_setup_complete=False)
+        db.session.add(u)
+        db.session.commit()
+        uid = u.id
+    assert client.get(f'/support/v1/users/{uid}', headers=H(key)).get_json()['account_type'] == 'guest'
+    with app.app_context():
+        db.session.get(User, uid).account_setup_complete = True
+        db.session.commit()
+    u = client.get(f'/support/v1/users/{uid}', headers=H(key)).get_json()
+    assert u['account_type'] == 'registered' and u['id'] == str(uid)
+
+
+def test_billing_summary_items_and_totals(client):
+    ids = seed()
+    key, _ = make_key()
+    b = client.get(f"/support/v1/users/{ids['ann']}/billing", headers=H(key)).get_json()
+    assert {i['name'] for i in b['items']} == {'AI for HR', 'Prompt Analytics'}
+    by = {i['name']: i for i in b['items']}
+    assert by['AI for HR']['price'] == '29.00' and by['Prompt Analytics']['price'] == '0.00'
+    assert all(i['type'] == 'course' and i['status'] == 'active' and i['period'] == 'one_time' and i['expires_at'] is None for i in b['items'])
+    assert b['total_paid'] == '29.00' and b['last_payment_at'] is not None     # 29 + 29 duplicate - 29 refunded
+    assert 'SECRET' not in json.dumps(b)
+
+
+def test_billing_event_receipts_and_privacy(client):
+    ids = seed()
+    key, _ = make_key()
+    with app.app_context():
+        e1 = Enrollment.query.filter_by(user_id=ids['ann'], course_id=ids['c1']).first()
+        db.session.add(UserActivity(user_id=ids['ann'], event_type='purchase_email', detail='sent', course_id=ids['c1'],
+                                    created_at=e1.enrolled_at + timedelta(seconds=4)))
+        db.session.commit()
+        enr_id = e1.id
+    ev = {e['id']: e for e in client.get(f"/support/v1/users/{ids['ann']}/billing/events", headers=H(key)).get_json()['items']}
+    paid = ev[f'enr-{enr_id}']
+    assert paid['receipt_status'] == 'sent' and paid['receipt_sent_at'] and paid['sent_to'] == 'a***@example.com'
+    assert paid['item_name'] == 'AI for HR' and paid['item_type'] == 'course' and paid['payment_method_type'] == 'other'
+    assert paid['document_number'] is None and paid['invoice_sent_at'] is None
+    granted = next(e for e in ev.values() if e['type'] == 'plan_changed')
+    assert granted['receipt_status'] == 'not_applicable' and granted['sent_to'] is None and granted['payment_method_type'] is None
+    assert 'ann@example.com' not in json.dumps(list(ev.values()))
+    with app.app_context():                                       # a failed send is reported as failed, without a sent time
+        UserActivity.query.filter_by(event_type='purchase_email').update({'detail': 'failed'})
+        db.session.commit()
+    paid = {e['id']: e for e in client.get(f"/support/v1/users/{ids['ann']}/billing/events", headers=H(key)).get_json()['items']}[f'enr-{enr_id}']
+    assert paid['receipt_status'] == 'failed' and paid['receipt_sent_at'] is None
+    act = client.get(f"/support/v1/users/{ids['ann']}/activity", headers=H(key)).get_json()['items']
+    assert not any('purchase' in e['summary'].lower() and e['type'] == 'other' for e in act)
+
+
+def test_purchase_email_helper_records_whether_it_went_out(monkeypatch):
+    import app as app_module
+    ids = seed()
+    with app.test_request_context('/'):
+        user = db.session.get(User, ids['ann'])
+        monkeypatch.setattr(app_module, 'send_email', lambda *a, **k: True)
+        assert app_module._send_purchase_email(user, ids['c1'], 'Welcome', '<p>hi</p>') is True
+        monkeypatch.setattr(app_module, 'send_email', lambda *a, **k: False)
+        assert app_module._send_purchase_email(user, None, 'Welcome', '<p>hi</p>') is False
+        rows = UserActivity.query.filter_by(user_id=ids['ann'], event_type='purchase_email').order_by(UserActivity.id).all()
+        assert [(r.detail, r.course_id) for r in rows] == [('sent', ids['c1']), ('failed', None)]
+        assert 'ann@example.com' not in ' '.join(r.detail for r in rows)
+
+
 # ------------------------------------------------------------------ contact form + existing behaviour
 def test_contact_form_creates_ticket_and_still_works(client, monkeypatch):
     import app as app_module

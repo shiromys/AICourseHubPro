@@ -29,6 +29,7 @@ import secrets
 import threading
 import uuid
 from datetime import datetime, timedelta
+from decimal import Decimal
 from functools import wraps
 from urllib.parse import quote, urlparse
 
@@ -465,30 +466,50 @@ def _account_status(u):
 
 
 def _users_to_dicts(users):
+    users = list(users)
+    guests = [_guest_dict(u) for u in users if isinstance(u, _Guest)]
+    users = [u for u in users if not isinstance(u, _Guest)]
     ids = [u.id for u in users]
     last_active, verified = _user_extras(ids)
     plans = _plans(ids)
+    earlier = _unlinked_ticket_ids([u.email for u in users])
     out = []
     for u in users:
         la = max([t for t in (u.last_login, last_active.get(u.id)) if t], default=None)
+        old = earlier.get((u.email or '').strip().lower())
         out.append({
             'id': str(u.id), 'name': u.name or '', 'email': u.email or '', 'plan': plans.get(u.id, 'No purchase yet'),
             'account_status': _account_status(u), 'created_at': _iso(u.created_at), 'last_active_at': _iso(la),
             'admin_url': _user_admin_url(u), 'email_verified': u.id in verified,
+            # Accounts made at guest checkout stay "guest" until the person sets a password (same id throughout).
+            'account_type': 'guest' if (u.signup_source == 'guest_checkout' and not u.account_setup_complete) else 'registered',
+            # If this person wrote to support before they had an account, say which guest id those tickets had.
+            'previous_ids': [f'g-{old}'] if old else [],
         })
-    return out
+    return out + guests
 
 
 def _tickets_to_dicts(tickets):
     previews = {}
     ids = [t.id for t in tickets]
+    loose = {(t.user_email or '').strip().lower() for t in tickets if not t.user_id}
+    owners = {e: i for e, i in db.session.query(func.lower(User.email), User.id).filter(func.lower(User.email).in_(list(loose))).all()} if loose else {}
+    guest_ids = _unlinked_ticket_ids(loose)
+
+    def owner_id(t):
+        if t.user_id:
+            return str(t.user_id)
+        e = (t.user_email or '').strip().lower()
+        if e in owners:                       # they have registered since: the ticket belongs to the account
+            return str(owners[e])
+        return f'g-{guest_ids[e]}' if e in guest_ids else f'g-{t.id}'
     if ids:
         for m in SupportMessage.query.filter(SupportMessage.ticket_id.in_(ids)) \
                 .order_by(SupportMessage.id.desc()).all():
             previews.setdefault(m.ticket_id, (m.body_text or '')[:200])
     return [{
         'id': str(t.id), 'subject': t.subject, 'status': t.status, 'priority': t.priority, 'channel': t.channel,
-        'user_id': str(t.user_id) if t.user_id else '', 'user_email': t.user_email, 'assignee': t.assignee,
+        'user_id': owner_id(t), 'user_email': t.user_email, 'assignee': t.assignee,
         'created_at': _iso(t.created_at), 'updated_at': _iso(t.updated_at),
         'last_message_preview': previews.get(t.id, ''),
     } for t in tickets]
@@ -499,12 +520,106 @@ def _message_dict(m):
             'body_text': m.body_text, 'body_html': m.body_html, 'attachments': [], 'created_at': _iso(m.created_at)}
 
 
-def _load_user_or_404(user_id):
-    u = db.session.get(User, user_id)
-    # Deleted accounts are treated as gone: the Nexus is told through user.deleted and must hold nothing about them.
-    if not u or u.is_deleted:
-        return None, err(404, 'not_found', 'User not found.')
-    return u, None
+class _Guest:
+    """Someone who has written to support but has no account (spec v4.2). They own no courses, payments or
+    activity, so id -1 (which no real user has) makes every lookup by user id come back empty."""
+    id = -1
+    is_deleted = False
+    login_count = 0
+    last_login = None
+    ban_expiry = None
+    signup_source = 'contact_form'
+    account_setup_complete = False
+    is_guest = True
+
+    def __init__(self, gid, email, name, created_at, last_active):
+        self.gid, self.email, self.name = gid, email, name
+        self.created_at, self.last_active = created_at, last_active
+
+
+def _unlinked_ticket_ids(emails):
+    """{lowercase email: smallest id of the tickets that address sent without an account}. That id is the guest's id."""
+    emails = [e for e in {(x or '').strip().lower() for x in emails} if e]
+    if not emails:
+        return {}
+    rows = db.session.query(func.lower(SupportTicket.user_email), func.min(SupportTicket.id)) \
+        .filter(SupportTicket.user_id.is_(None), func.lower(SupportTicket.user_email).in_(emails)) \
+        .group_by(func.lower(SupportTicket.user_email)).all()
+    return {e: i for e, i in rows}
+
+
+def _guest_for_email(email):
+    """The guest behind this address, or None if the address has (or ever had) an account or never wrote in."""
+    email = (email or '').strip().lower()
+    if not email or User.query.filter(func.lower(User.email) == email).first():
+        return None
+    rows = SupportTicket.query.filter(func.lower(SupportTicket.user_email) == email).order_by(SupportTicket.id).all()
+    if not rows:
+        return None
+    first = rows[0]
+    who = db.session.query(SupportMessage.author).filter(SupportMessage.ticket_id == first.id, SupportMessage.type == 'user') \
+        .order_by(SupportMessage.id).first()
+    return _Guest(f'g-{first.id}', first.user_email, (who[0] if who else '') or email.split('@')[0],
+                  first.created_at, max(r.updated_at for r in rows))
+
+
+def _guests_matching(email, term, room):
+    """Guests whose address matches, for GET /users. Skips anyone who has (or had) an account."""
+    if room <= 0:
+        return []
+    q = db.session.query(func.lower(SupportTicket.user_email)).filter(SupportTicket.user_id.is_(None))
+    if email:
+        q = q.filter(func.lower(SupportTicket.user_email) == email)
+    if term:
+        q = q.filter(func.lower(SupportTicket.user_email).like(_like(term), escape='\\'))
+    emails = [e for (e,) in q.distinct().limit(room * 3).all() if e]
+    known = {e for (e,) in db.session.query(func.lower(User.email)).filter(func.lower(User.email).in_(emails)).all()} if emails else set()
+    out = []
+    for e in emails:
+        if e in known:
+            continue
+        g_ = _guest_for_email(e)
+        if g_:
+            out.append(_guest_dict(g_))
+            if len(out) >= room:
+                break
+    return out
+
+
+def _guest_dict(g_):
+    return {'id': g_.gid, 'name': g_.name or '', 'email': g_.email or '', 'plan': 'No purchase yet',
+            'account_status': 'active', 'created_at': _iso(g_.created_at), 'last_active_at': _iso(g_.last_active),
+            'admin_url': f'{_frontend_base()}/admin', 'email_verified': False, 'account_type': 'guest', 'previous_ids': []}
+
+
+def _pid(person):
+    """The id the Nexus sees for a person."""
+    return person.gid if isinstance(person, _Guest) else str(person.id)
+
+
+def _load_user_or_404(raw_id):
+    """Turns the {id} of a path into a User or a _Guest. Accepts a number (an account), g-<number> (a guest; if that
+    person has registered since, the account is returned), or an email address. Deleted accounts are treated as gone:
+    the Nexus is told through user.deleted and must hold nothing about them."""
+    raw = str(raw_id or '').strip()
+    nope = err(404, 'not_found', 'User not found.')
+    user = guest = None
+    if raw.isdigit() and len(raw) < 10:
+        user = db.session.get(User, int(raw))
+    elif raw.lower().startswith('g-') and raw[2:].isdigit() and len(raw) < 14:
+        t = db.session.get(SupportTicket, int(raw[2:]))
+        if t is None or t.user_id:
+            return None, nope
+        user = User.query.filter(func.lower(User.email) == (t.user_email or '').lower()).first()
+        if not user:
+            guest = _guest_for_email(t.user_email)
+    elif '@' in raw and len(raw) < 255:
+        user = User.query.filter(func.lower(User.email) == raw.lower()).first()
+        if not user:
+            guest = _guest_for_email(raw)
+    if user:
+        return (None, nope) if user.is_deleted else (user, None)
+    return (guest, None) if guest else (None, nope)
 
 
 # ==========================================================================
@@ -754,10 +869,13 @@ def list_users():
     rows = q.order_by(User.id.desc()).limit(limit + 1).all()
     more = len(rows) > limit
     rows = rows[:limit]
-    return _list_response(_users_to_dicts(rows), _encode_cursor({'i': rows[-1].id}) if more and rows else None)
+    items = _users_to_dicts(rows)
+    if not cur and (email or term):           # people who only wrote to support (guests) are users too
+        items += _guests_matching(email, term, limit - len(items))
+    return _list_response(items, _encode_cursor({'i': rows[-1].id}) if more and rows else None)
 
 
-@bp.route('/users/<int:user_id>', methods=['GET'])
+@bp.route('/users/<user_id>', methods=['GET'])
 @nexus_auth('support')
 def get_user(user_id):
     u, e = _load_user_or_404(user_id)
@@ -766,7 +884,7 @@ def get_user(user_id):
     return jsonify(_users_to_dicts([u])[0]), 200
 
 
-@bp.route('/users/<int:user_id>/tickets', methods=['GET'])
+@bp.route('/users/<user_id>/tickets', methods=['GET'])
 @nexus_auth('support')
 def user_tickets(user_id):
     u, e = _load_user_or_404(user_id)
@@ -859,7 +977,7 @@ def _window_args():
     return since, until, types
 
 
-@bp.route('/users/<int:user_id>/activity', methods=['GET'])
+@bp.route('/users/<user_id>/activity', methods=['GET'])
 @nexus_auth('activity:read')
 def user_activity(user_id):
     u, e = _load_user_or_404(user_id)
@@ -878,18 +996,46 @@ def user_activity(user_id):
 # Billing (read-only; one-time course purchases, no card or bank details)
 # ==========================================================================
 
-def _billing_events(user, since, until, types):
-    lo = max(since or datetime.min, _history_window())
+def _mask_email(email):
+    """j***@gmail.com - never the full address."""
+    local, _, domain = (email or '').partition('@')
+    return f'{local[:1]}***@{domain}' if local and domain else None
+
+
+def _billing_events(user, since, until, types, lifetime=False):
+    # lifetime=True ignores the history window; it is only used to add up totals, never to list events.
+    lo = datetime.min if lifetime else max(since or datetime.min, _history_window())
     hi = until or (_now() + timedelta(days=1))
     titles = {c.id: c.title for c in Course.query.all()}
     events = []
+    # The purchase-confirmation email is our receipt: app.py records whether it reached the mail provider.
+    mails = UserActivity.query.filter(UserActivity.user_id == user.id, UserActivity.event_type == 'purchase_email').all()
 
-    def add(eid, etype, at, cents, currency, status_, desc, failure=None):
+    def receipt_for(enr):
+        best = None
+        for m in mails:
+            if m.course_id not in (None, enr.course_id) or not enr.enrolled_at or not m.created_at:
+                continue
+            if enr.enrolled_at - timedelta(minutes=2) <= m.created_at <= enr.enrolled_at + timedelta(days=1):
+                if best is None or abs(m.created_at - enr.enrolled_at) < abs(best.created_at - enr.enrolled_at):
+                    best = m
+        return best
+
+    def add(eid, etype, at, cents, currency, status_, desc, failure=None, item=None, receipt=None):
         if at is None or at < lo or at > hi or (types and etype not in types):
             return
+        paid_kind = etype in ('payment_succeeded', 'payment_failed', 'refunded')
+        sent = (receipt.detail or '').strip().lower().startswith('sent') if receipt else None
         events.append({'id': eid, 'type': etype, 'occurred_at': _iso(at), '_t': at, 'amount': _money(cents),
                        'currency': (currency or 'USD').upper()[:3], 'status': status_, 'invoice_number': None,
-                       'description': _short(desc), 'failure_reason': failure})
+                       'description': _short(desc), 'failure_reason': failure,
+                       'item_name': _short(item, 200) if item else None, 'item_type': 'course' if item else None,
+                       # Stripe Checkout lets the buyer pay by card or wallet and we do not keep which: type "other".
+                       'payment_method_type': 'other' if paid_kind else None, 'document_number': None,
+                       'receipt_status': ('sent' if sent else 'failed') if receipt else 'not_applicable',
+                       'receipt_sent_at': _iso(receipt.created_at) if receipt and sent else None,
+                       'invoice_sent_at': None,
+                       'sent_to': _mask_email(user.email) if receipt else None})
 
     for e in Enrollment.query.filter_by(user_id=user.id).all():
         title = titles.get(e.course_id, 'a course')
@@ -902,46 +1048,62 @@ def _billing_events(user, since, until, types):
             elif e.amount_estimated:
                 note = ' (estimated from list price)'
             kind = 'Pro Bundle' if e.payment_source == 'stripe_bundle' else 'Course'
-            add(f'enr-{e.id}', 'payment_succeeded', e.enrolled_at, cents, e.currency, 'paid', f'{kind} purchase: {title}{note}')
+            add(f'enr-{e.id}', 'payment_succeeded', e.enrolled_at, cents, e.currency, 'paid', f'{kind} purchase: {title}{note}',
+                item=title, receipt=receipt_for(e))
         else:
             why = 'granted by our team' if e.payment_source == 'admin_grant' else 'free'
-            add(f'enr-{e.id}', 'plan_changed', e.enrolled_at, 0, e.currency, 'paid', f'Course access {why}: {title}')
+            add(f'enr-{e.id}', 'plan_changed', e.enrolled_at, 0, e.currency, 'paid', f'Course access {why}: {title}', item=title)
     for f in FlaggedPayment.query.filter_by(user_id=user.id).all():
         title = titles.get(f.course_id, 'a course')
         tail = {'credit_given': ' - credit given', 'declined': ' - no refund'}.get(f.outcome, '')
         add(f'flag-{f.id}', 'payment_succeeded', f.created_at, f.amount_cents, f.currency, 'paid',
-            f'Duplicate payment for {title} (flagged for review{tail})')
+            f'Duplicate payment for {title} (flagged for review{tail})', item=title)
         if f.resolved and f.outcome == 'refunded':
             add(f'flag-{f.id}-refund', 'refunded', f.resolved_at or f.created_at, f.amount_cents, f.currency, 'refunded',
-                f'Duplicate payment refunded: {title}')
+                f'Duplicate payment refunded: {title}', item=title)
     events.sort(key=lambda ev: (ev['_t'], ev['id']), reverse=True)
     for ev in events:
         ev.pop('_t')
     return events
 
 
-@bp.route('/users/<int:user_id>/billing', methods=['GET'])
+@bp.route('/users/<user_id>/billing', methods=['GET'])
 @nexus_auth('billing:read')
 def user_billing(user_id):
     u, e = _load_user_or_404(user_id)
     if e:
         return e
     plan = _plans([u.id])[u.id]
-    rows = Enrollment.query.filter_by(user_id=u.id).all()
+    rows = Enrollment.query.filter_by(user_id=u.id).order_by(Enrollment.enrolled_at.desc()).all()
     paid = [r for r in rows if r.payment_source in ('stripe', 'stripe_bundle') or r.stripe_session_id]
     currency = next((r.currency for r in paid if r.currency), None) or 'USD'
+    events = _billing_events(u, None, None, set(), lifetime=True)
+    by_id = {ev['id']: ev for ev in events}
+    titles = {c.id: c.title for c in Course.query.filter(Course.id.in_([r.course_id for r in rows])).all()} if rows else {}
+    payments = [ev for ev in events if ev['type'] == 'payment_succeeded']       # newest first
+    total = sum((Decimal(ev['amount']) for ev in payments), Decimal('0')) \
+        - sum((Decimal(ev['amount']) for ev in events if ev['type'] == 'refunded'), Decimal('0'))
+    items = []
+    for r in rows[:100]:
+        ev = by_id.get(f'enr-{r.id}')
+        items.append({'name': _short(titles.get(r.course_id, f'Course #{r.course_id}')), 'type': 'course', 'status': 'active',
+                      'price': ev['amount'] if ev and ev['type'] == 'payment_succeeded' else '0.00',
+                      'currency': (r.currency or currency or 'USD').upper()[:3], 'period': 'one_time',
+                      'purchased_at': _iso(r.enrolled_at), 'expires_at': None})
     return jsonify({
-        'user_id': str(u.id), 'plan': plan,
+        'user_id': _pid(u), 'plan': plan,
         # Courses are bought once and kept for life, so nothing renews, is "due" or can go past due.
         'plan_status': 'active' if rows else 'none', 'billing_period': 'one_time' if paid else 'none',
         'next_renewal_at': None, 'current_period_end': None, 'amount_due': '0.00', 'currency': currency.upper()[:3],
         # Stripe Checkout lets the buyer pay by card or wallet and we do not keep which, so we only say "other".
         'payment_method_type': 'other' if paid else 'none',
         'billing_admin_url': _user_admin_url(u),
+        'items': items, 'last_payment_at': payments[0]['occurred_at'] if payments else None,
+        'total_paid': f'{max(total, Decimal("0")):.2f}',
     }), 200
 
 
-@bp.route('/users/<int:user_id>/billing/events', methods=['GET'])
+@bp.route('/users/<user_id>/billing/events', methods=['GET'])
 @nexus_auth('billing:read')
 def user_billing_events(user_id):
     u, e = _load_user_or_404(user_id)
@@ -964,7 +1126,7 @@ def _cell(v):
     return _short(v, 200)
 
 
-@bp.route('/users/<int:user_id>/sections', methods=['GET'])
+@bp.route('/users/<user_id>/sections', methods=['GET'])
 @nexus_auth('support')
 def user_sections(user_id):
     u, e = _load_user_or_404(user_id)
@@ -983,7 +1145,8 @@ def user_sections(user_id):
         {'label': 'Certificates issued', 'value': str(sum(1 for r in enrs if r.certificate_id))},
         {'label': 'Logins', 'value': str(u.login_count or 0)},
         {'label': 'Last login', 'value': d(u.last_login) or 'Never'},
-        {'label': 'Sign-up route', 'value': 'Guest checkout' if u.signup_source == 'guest_checkout' else 'Normal sign-up'},
+        {'label': 'Sign-up route', 'value': ('No account (has only written to support)' if isinstance(u, _Guest) else
+                                            'Guest checkout' if u.signup_source == 'guest_checkout' else 'Normal sign-up')},
         {'label': 'Password set', 'value': 'Yes' if u.account_setup_complete else 'No (guest has not finished account setup)'},
         {'label': 'Weekly digest', 'value': (sub.status.capitalize() if sub else 'Not subscribed')},
     ]
@@ -1029,7 +1192,7 @@ def user_sections(user_id):
         table('certificates', 'Certificates',
               (('course', 'Course'), ('certificate_id', 'Certificate ID'), ('issued', 'Issued')), cert_rows),
     ]
-    return jsonify({'user_id': str(u.id), 'sections': sections}), 200
+    return jsonify({'user_id': _pid(u), 'sections': sections}), 200
 
 
 # ==========================================================================
