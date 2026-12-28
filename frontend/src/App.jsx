@@ -58,6 +58,15 @@ const CourseIdRedirect = () => {
   return <Navigate to={`/courses/${id}`} replace />;
 };
 
+// --- 1c. Home: people who are already logged in go straight to their dashboard ---
+// Decided before anything is drawn, so the home page never appears for a moment first.
+const HomeRoute = () => {
+  if (localStorage.getItem('token')) {
+    return <Navigate to={localStorage.getItem('user_role') === 'admin' ? '/admin' : '/dashboard'} replace />;
+  }
+  return <Home />;
+};
+
 // --- 2. Admin Protection Wrapper ---
 const AdminRoute = ({ children }) => {
   const role = localStorage.getItem('user_role');
@@ -72,26 +81,31 @@ function App() {
   // =====================================================
   // 1. MAINTENANCE MODE LOGIC
   // =====================================================
-  const [isMaintenance, setIsMaintenance] = useState(false);
-  const [maintenanceUntil, setMaintenanceUntil] = useState(null);
-  const [checkingMaintenance, setCheckingMaintenance] = useState(true);
-  const userRole = localStorage.getItem('user_role'); 
+  // Non-blocking: render the app immediately and apply the maintenance screen when the
+  // settings arrive. The last known value is cached so repeat visits never flash.
+  const cached = (() => {
+    try { return JSON.parse(localStorage.getItem('ach_maintenance') || 'null'); } catch (e) { return null; }
+  })();
+  const [isMaintenance, setIsMaintenance] = useState(!!(cached && cached.maintenance));
+  const [maintenanceUntil, setMaintenanceUntil] = useState((cached && cached.until) || null);
+  const userRole = localStorage.getItem('user_role');
 
   useEffect(() => {
-    axios.get(`${API_BASE_URL}/api/settings`)
+    axios.get(`${API_BASE_URL}/api/settings`, { timeout: 8000 })
       .then(res => {
-        setIsMaintenance(res.data.maintenance);
+        setIsMaintenance(!!res.data.maintenance);
         setMaintenanceUntil(res.data.maintenance_until || null);
-        setCheckingMaintenance(false);
+        try {
+          localStorage.setItem('ach_maintenance', JSON.stringify({
+            maintenance: !!res.data.maintenance,
+            until: res.data.maintenance_until || null,
+          }));
+        } catch (e) { /* ignore */ }
       })
       .catch((e) => {
         console.error("Maintenance check failed:", e);
-        setCheckingMaintenance(false);
       });
   }, []);
-
-  // 2. CHECKING STATE (Show spinner/blank while checking)
-  if (checkingMaintenance) return <div className="h-screen w-screen bg-black" />;
 
   // 3. BLOCK ACCESS IF MAINTENANCE IS ON (And user is not Admin)
   // We allow access to '/login' so Admins can get in to turn it off.
@@ -113,7 +127,7 @@ function App() {
       
       <Routes>
         {/* --- Public Routes --- */}
-        <Route path="/" element={<Home />} />
+        <Route path="/" element={<HomeRoute />} />
         <Route path="/login" element={<Login />} />
         <Route path="/signup" element={<Register />} />
         <Route path="/register" element={<Register />} />
