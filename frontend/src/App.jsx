@@ -59,6 +59,15 @@ const CourseIdRedirect = () => {
   return <Navigate to={`/courses/${id}`} replace />;
 };
 
+// --- 1c. Home: people who are already logged in go straight to their dashboard ---
+// Decided before anything is drawn, so the home page never appears for a moment first.
+const HomeRoute = () => {
+  if (localStorage.getItem('token')) {
+    return <Navigate to={localStorage.getItem('user_role') === 'admin' ? '/admin' : '/dashboard'} replace />;
+  }
+  return <Home />;
+};
+
 // --- 2. Admin Protection Wrapper ---
 const AdminRoute = ({ children }) => {
   const role = localStorage.getItem('user_role');
@@ -122,7 +131,7 @@ function App() {
       
       <Routes>
         {/* --- Public Routes --- */}
-        <Route path="/" element={<Home />} />
+        <Route path="/" element={<HomeRoute />} />
         <Route path="/login" element={<Login />} />
         <Route path="/signup" element={<Register />} />
         <Route path="/register" element={<Register />} />

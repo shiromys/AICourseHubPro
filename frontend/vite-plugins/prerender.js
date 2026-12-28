@@ -2,6 +2,11 @@
 // fresh sitemap.xml) into the build folder, so crawlers that do not run JavaScript still get each
 // page's real text, links, title, description and structured data.
 //
+// What a visitor sees while the app is still loading:
+//  - home page: the real home page, saved as HTML (src/entry-prerender.jsx). React takes over in place.
+//  - every other page: a plain white screen. The text copy stays in the file for crawlers, but it is
+//    hidden from anyone whose browser runs JavaScript, so it never flashes up before the real page.
+//
 // It only ADDS files and rewrites dist/index.html's head and root. If anything goes wrong (for
 // example the course list cannot be fetched) the build still succeeds with what it has and says
 // so in the log. Set PRERENDER=0 to skip it entirely. PRERENDER_API_URL overrides where the course
@@ -9,6 +14,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { build } from 'vite';
+import react from '@vitejs/plugin-react';
 import { fetchHashnodePosts } from './hashnode.js';
 
 const escAttr = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -16,6 +23,34 @@ const escText = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').re
 const xmlEsc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 const SNAPSHOT_CSS = '.seo-snapshot{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:46rem;margin:0 auto;padding:4rem 1.25rem;line-height:1.6;color:#e5e7eb;background:#000;min-height:100vh}.seo-snapshot a{color:#f87171}.seo-snapshot ul,.seo-snapshot ol{padding-left:1.25rem}.seo-snapshot nav ul{list-style:none;display:flex;gap:1rem;flex-wrap:wrap;padding:0}';
+
+const FIRST_PAINT_CSS = '.hide-prerender .prerender{min-height:100vh;background:#fff}.hide-prerender .prerender>*{display:none!important}';
+
+// Runs in <head>, before anything is drawn. The saved page is shown only when it is what the app is
+// about to show anyway: right address, real page (not the text copy), not logged in (they are sent to the
+// dashboard), and no maintenance screen. If the app's own script cannot be loaded, the saved page is shown.
+const firstPaintScript = (expectedPath, isRealPage) => `<script>(function(){var h=document.documentElement,here=location.pathname.replace(/\\/+$/,'')==='${expectedPath === '/' ? '' : expectedPath}',show=here&&${isRealPage};
+try{if(localStorage.getItem('token')||(JSON.parse(localStorage.getItem('ach_maintenance')||'null')||{}).maintenance)show=false}catch(e){}
+if(!show)h.classList.add('hide-prerender');
+addEventListener('error',function(e){var t=e.target;if(here&&t&&t.tagName==='SCRIPT'&&t.type==='module')h.classList.remove('hide-prerender')},true)})()</script>`;
+
+// The real home page as HTML. Returns '' if it cannot be made; the text copy is used instead.
+async function renderHomePage(courses) {
+  const tmp = path.resolve('node_modules/.ach-prerender');
+  try {
+    await build({
+      configFile: false,
+      logLevel: 'error',
+      plugins: [react()],
+      build: { ssr: 'src/entry-prerender.jsx', outDir: tmp, emptyOutDir: true, copyPublicDir: false, rollupOptions: { output: { entryFileNames: 'entry.mjs' } } },
+    });
+    const { renderHome } = await import(`${pathToFileURL(path.join(tmp, 'entry.mjs')).href}?t=${Date.now()}`);
+    return renderHome(courses);
+  } catch (e) {
+    console.warn(`[prerender] could not save the real home page (${e && e.message ? e.message : e}); using the text copy, hidden from visitors`);
+    return '';
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+}
 
 // /<slug> -> /blog/<slug>; the blog home and anything else (tags, feeds...) -> /blog
 const oldBlogTarget = (url) => {
@@ -92,18 +127,18 @@ function headHtml(meta, buildHead) {
   return parts.join('\n    ');
 }
 
-function render(template, meta, snapshot, expectedPath, buildHead) {
+// realPage: the page's own HTML, when there is one. The text copy then goes in <noscript> for crawlers.
+function render(template, meta, snapshot, expectedPath, buildHead, realPage = '') {
   let html = template
     .replace(/<title>[\s\S]*?<\/title>\s*/i, '')
     .replace(/<meta\s+(?:name|property)="(?:title|description|og:[^"]+|twitter:[^"]+)"[^>]*>\s*/gi, '')
     .replace(/<link\s+rel="canonical"[^>]*>\s*/gi, '');
-  const style = snapshot ? `\n    <style>${SNAPSHOT_CSS}</style>` : '';
-  html = html.replace('</head>', `    ${headHtml(meta, buildHead)}${style}\n  </head>`);
+  const style = snapshot ? `\n    <style>${SNAPSHOT_CSS}${FIRST_PAINT_CSS}</style>\n    ${firstPaintScript(expectedPath, !!realPage)}` : '';
+  html = html.replace('</head>', () => `    ${headHtml(meta, buildHead)}${style}\n  </head>`);
   if (!/<div id="root"><\/div>/.test(html)) throw new Error('could not find <div id="root"></div> in index.html');
-  const guard = snapshot
-    ? `<script>if(location.pathname.replace(/\\/+$/,'')!=='${expectedPath === '/' ? '' : expectedPath}'){var r=document.getElementById('root');if(r)r.innerHTML='';}</script>`
-    : '';
-  html = html.replace('<div id="root"></div>', `<div id="root">${snapshot || ''}</div>${guard}`);
+  const body = realPage ? `${realPage}<noscript>${snapshot}</noscript>` : snapshot;
+  // a function, so that "$" in the page text (prices) is never read as a replacement pattern
+  html = html.replace('<div id="root"></div>', () => `<div id="root">${body ? `<div class="prerender" data-prerender="1">${body}</div>` : ''}</div>`);
   return html;
 }
 
@@ -147,8 +182,9 @@ async function run(outDir, apiUrl) {
   };
 
   // public pages
+  const homePage = await renderHomePage(withSlug);
   for (const p of Object.keys(PAGES)) {
-    write(p, render(template, metaForStaticPath(p), snapshotFor(p, withSlug, { entries: blogEntries, baked }), p, buildHead));
+    write(p, render(template, metaForStaticPath(p), snapshotFor(p, withSlug, { entries: blogEntries, baked }), p, buildHead, p === '/' ? homePage : ''));
   }
   // pages that must stay out of search: head only
   for (const p of Object.keys(NOINDEX_PAGES)) {
