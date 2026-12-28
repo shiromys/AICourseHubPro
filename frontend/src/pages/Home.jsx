@@ -3,24 +3,11 @@ import { useNavigate, Link } from 'react-router-dom';
 import Navbar from '../components/Navbar';
 import Footer from '../components/Footer';
 import NewsletterSignup from '../components/NewsletterSignup';
+import API_BASE_URL from '../config';
 
-const Home = () => {
+// initialCourses is only passed when the build saves this page as HTML (src/entry-prerender.jsx).
+const Home = ({ initialCourses = [] }) => {
   const navigate = useNavigate();
-
-  // --- 1. NEW: AUTO-REDIRECT LOGIC ---
-  // If the user is already logged in, kick them to the Dashboard immediately.
-  useEffect(() => {
-    const token = localStorage.getItem('token');
-    const role = localStorage.getItem('user_role'); // Assuming you store role in login
-
-    if (token) {
-      if (role === 'admin') {
-        navigate('/admin');
-      } else {
-        navigate('/dashboard');
-      }
-    }
-  }, [navigate]);
 
   // --- STATE ---
   const [textIndex, setTextIndex] = useState(0);
@@ -28,11 +15,11 @@ const Home = () => {
   const [isDeleting, setIsDeleting] = useState(false);
   const typingWords = ["Human Resources", "Public Services","Automation", "Education", "Business"];
   const [openFaq, setOpenFaq] = useState(null);
-  const [courses, setCourses] = useState([]);
+  const [courses, setCourses] = useState(initialCourses);
 
   // Fetch courses so we can navigate directly to the right course page
   useEffect(() => {
-    fetch(`${import.meta.env.VITE_API_BASE_URL || 'https://api.aicoursehubpro.com'}/api/courses`)
+    fetch(`${API_BASE_URL}/api/courses`)
       .then(r => r.json())
       .then(data => setCourses(Array.isArray(data) ? data : []))
       .catch(() => {});
